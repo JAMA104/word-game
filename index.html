@@ -29,6 +29,18 @@ let offset = 0;
 onValue(ref(db, '.info/serverTimeOffset'), s => { offset = s.val() || 0; });
 const now = () => Date.now() + offset;
 
+
+// ---------- optional pictures ----------
+// Upload safe.png, strike.png, out.png, win.png or gameover.png (or .gif / .jpg) next to this file
+// and they replace the emoji on the results screens. No picture = the emoji is shown.
+const PIC_EXT = ['png', 'gif', 'jpg', 'jpeg'];
+window.picErr = img => {
+  const i = +img.dataset.i + 1;
+  if (i < PIC_EXT.length) { img.dataset.i = i; img.src = img.dataset.n + '.' + PIC_EXT[i]; }
+  else { img.nextElementSibling.hidden = false; img.remove(); }
+};
+const pic = (name, emoji) => `<img class="pic" src="${name}.png" data-n="${name}" data-i="0" alt="" onerror="picErr(this)"><div class="big-emoji" hidden>${emoji}</div>`;
+
 const params = new URLSearchParams(location.search);
 let code = null, pid = null, meta = null, me = null, shownKey = null;
 let unsubs = [];
@@ -144,7 +156,7 @@ function render() {
   } else if (st === 'ended') {
     const won = meta.winnerIds && meta.winnerIds[pid];
     body = `<div class="outcome ${won ? 'good' : ''}" style="${won ? '' : 'background:#fff'}">
-      <div class="big-emoji">${won ? '🏆' : '🎉'}</div>
+      ${won ? pic('win', '🏆') : pic('gameover', '🎉')}
       <h2>${won ? 'You win!' : 'Game over!'}</h2>
       <p>${(meta.winners || []).length > 1 ? 'Winners' : 'Winner'}: <b>${(meta.winners || []).map(esc).join(', ')}</b></p></div>
       <div id="res"></div>`;
@@ -191,10 +203,10 @@ async function showResults(round) {
       const why = myGroup && myGroup.n > 1
         ? `${myGroup.n} people said <b>“${esc(myGroup.label)}”</b>`
         : (mine ? `Your teacher gave you a strike for <b>“${esc(mine)}”</b>` : 'No answer in time');
-      outcome = `<div class="outcome bad"><div class="big-emoji">${out ? '😵' : '❌'}</div>
+      outcome = `<div class="outcome bad">${out ? pic('out', '😵') : pic('strike', '❌')}
         <h2>${out ? "You're out!" : 'Strike!'}</h2><p>${why}</p></div>`;
     } else {
-      outcome = `<div class="outcome good"><div class="big-emoji">✅</div><h2>Safe!</h2>
+      outcome = `<div class="outcome good">${pic('safe', '✅')}<h2>Safe!</h2>
         <p>${mine ? `<b>“${esc(mine)}”</b> — ` : ''}nobody else said it.</p></div>`;
     }
   }

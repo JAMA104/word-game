@@ -76,3 +76,6 @@ input[type=checkbox]{width:20px;height:20px;vertical-align:middle;margin-right:6
 .list li{padding:6px 0;border-bottom:1px solid var(--line)}
 .shake{animation:shake .3s}
 @keyframes shake{25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
+
+/* optional result pictures (safe.png, strike.png, out.png, win.png, gameover.png) */
+.pic{display:block;max-width:100%;max-height:180px;margin:0 auto 8px;border-radius:12px;object-fit:contain}
