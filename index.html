@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>Don't Say the Same Thing</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="player">
+<div id="app" style="max-width:520px"><p class="muted">Loading…</p></div>
+
+<script type="module">
+import { firebaseConfig } from './config.js';
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
+import { getDatabase, ref, set, get, push, update, onValue, onDisconnect, serverTimestamp }
+  from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js';
+
+const app = document.getElementById('app');
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+if (!firebaseConfig || String(firebaseConfig.apiKey).startsWith('PASTE')) {
+  app.innerHTML = `<div class="card center"><h2>Not set up yet</h2><p>Ask your teacher.</p></div>`;
+  throw new Error('config missing');
+}
+
+const db = getDatabase(initializeApp(firebaseConfig));
+let offset = 0;
+onValue(ref(db, '.info/serverTimeOffset'), s => { offset = s.val() || 0; });
+const now = () => Date.now() + offset;
+
+const params = new URLSearchParams(location.search);
+let code = null, pid = null, meta = null, me = null, shownKey = null;
+let unsubs = [];
+const resultsCache = {};
+const ansKey = r => `dsst_ans_${code}_${pid}_${r}`;
+const myAnswer = r => localStorage.getItem(ansKey(r));
+
+// ---------- join ----------
+function joinScreen(msg) {
+  unsubs.forEach(u => u()); unsubs = [];
+  app.innerHTML = `<div class="card center narrow">
+    <h1>Don't Say the Same Thing</h1>
+    ${msg ? `<p class="err">${esc(msg)}</p>` : ''}
+    <label>Room code<input id="code" maxlength="4" autocapitalize="characters" autocomplete="off"
+      value="${esc((params.get('room') || '').toUpperCase())}" style="text-transform:uppercase;letter-spacing:.2em;font-weight:800"></label>
+    <label>Your name<input id="name" maxlength="20" autocomplete="off" value="${esc(localStorage.getItem('dsst_name') || '')}"></label>
+    <button id="join" class="btn big block">Join ▶</button></div>`;
+  $('#join').onclick = join;
+  $('#name').onkeydown = e => { if (e.key === 'Enter') join(); };
+  if (!$('#code').value) $('#code').focus(); else $('#name').focus();
+}
+
+async function join() {
+  const c = $('#code').value.trim().toUpperCase();
+  const n = $('#name').value.trim().replace(/\s+/g, ' ');
+  if (c.length !== 4) return joinScreen('Please type the 4-letter room code.');
+  if (!n) { $('#name').focus(); return; }
+  $('#join').disabled = true;
+  try {
+    const m = await get(ref(db, `rooms/${c}/meta`));
+    if (!m.exists()) return joinScreen(`Room ${c} not found. Check the code.`);
+    localStorage.setItem('dsst_name', n);
+    let p = localStorage.getItem('dsst_pid_' + c);
+    if (p && (await get(ref(db, `rooms/${c}/players/${p}`))).exists()) {
+      await update(ref(db, `rooms/${c}/players/${p}`), { name: n });
+    } else {
+      const r = push(ref(db, `rooms/${c}/players`));
+      p = r.key;
+      await set(r, { name: n, strikes: 0, out: false, online: true, joined: serverTimestamp() });
+      localStorage.setItem('dsst_pid_' + c, p);
+    }
+    enterRoom(c, p);
+  } catch (e) {
+    console.error(e);
+    joinScreen('Could not connect. Check your internet and try again.');
+  }
+}
+
+function enterRoom(c, p) {
+  code = c; pid = p; shownKey = null;
+  history.replaceState(null, '', '?room=' + c);
+  const myRef = ref(db, `rooms/${c}/players/${p}`);
+  unsubs.push(onValue(ref(db, '.info/connected'), s => {
+    if (s.val() === true) {
+      onDisconnect(ref(db, `rooms/${c}/players/${p}/online`)).set(false);
+      get(myRef).then(x => { if (x.exists()) set(ref(db, `rooms/${c}/players/${p}/online`), true); });
+    }
+  }));
+  unsubs.push(onValue(ref(db, `rooms/${c}/meta`), s => {
+    meta = s.val();
+    if (!meta) { localStorage.removeItem('dsst_pid_' + c); return joinScreen('That room has closed.'); }
+    render();
+  }));
+  unsubs.push(onValue(myRef, s => {
+    me = s.val();
+    if (!me) { localStorage.removeItem('dsst_pid_' + c); return joinScreen('You were removed from the room. You can join again.'); }
+    render();
+  }));
+}
+
+// ---------- screens ----------
+function header() {
+  const max = meta.settings.maxStrikes, s = Math.min(me.strikes || 0, max);
+  return `<header class="bar"><b>${esc(me.name)}</b>
+    <span class="strikes" title="${s} of ${max} strikes"><span class="x">${'✖'.repeat(s)}</span><span class="o">${'●'.repeat(max - s)}</span></span></header>`;
+}
+
+function render() {
+  if (!meta || !me) return;
+  const r = meta.round;
+  const key = [meta.state, r, me.out, !!myAnswer(r), me.strikes, me.name].join('|');
+  if (key === shownKey) return;
+  shownKey = key;
+  const st = meta.state;
+  let body = '';
+
+  if (st === 'lobby') {
+    body = `<div class="card center"><div class="big-emoji">✅</div><h2>You're in!</h2>
+      <p>Wait for your teacher to start the game.</p></div>`;
+  } else if (st === 'answering') {
+    if (me.out) {
+      body = `<div class="card center"><p class="muted">Round ${r} · You're out — watch the game!</p>
+        <div class="topic">${esc(meta.topic)}</div><div id="timer" class="timer">–</div></div>`;
+    } else if (myAnswer(r)) {
+      body = `<div class="card center"><p class="muted">Round ${r}</p><div class="topic">${esc(meta.topic)}</div>
+        <p>You sent: <b style="font-size:1.4rem">${esc(myAnswer(r))}</b></p>
+        <div id="timer" class="timer">–</div><p class="muted">Waiting for everyone…</p></div>`;
+    } else {
+      body = `<div class="card center"><p class="muted">Round ${r} · Say something nobody else will say!</p>
+        <div class="topic">${esc(meta.topic)}</div>
+        <div id="timer" class="timer">–</div>
+        <input id="word" maxlength="30" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+          placeholder="Type ONE word" style="text-align:center;font-size:1.4rem">
+        <button id="send" class="btn big block">Send ▶</button></div>`;
+    }
+  } else if (st === 'review') {
+    body = `<div class="card center"><div class="big-emoji">⏱</div><h2>Time's up!</h2>
+      <p>Your teacher is checking the answers…</p>
+      ${myAnswer(r) ? `<p>You said: <b>${esc(myAnswer(r))}</b></p>` : ''}</div>`;
+  } else if (st === 'results') {
+    body = `<div id="res"><div class="card center"><p class="muted">Loading results…</p></div></div>`;
+  } else if (st === 'ended') {
+    const won = meta.winnerIds && meta.winnerIds[pid];
+    body = `<div class="outcome ${won ? 'good' : ''}" style="${won ? '' : 'background:#fff'}">
+      <div class="big-emoji">${won ? '🏆' : '🎉'}</div>
+      <h2>${won ? 'You win!' : 'Game over!'}</h2>
+      <p>${(meta.winners || []).length > 1 ? 'Winners' : 'Winner'}: <b>${(meta.winners || []).map(esc).join(', ')}</b></p></div>
+      <div id="res"></div>`;
+  }
+  app.innerHTML = header() + body;
+
+  if ($('#send')) {
+    const send = async () => {
+      const w = $('#word').value.trim().replace(/\s+/g, ' ');
+      if (!w) { $('#word').focus(); return; }
+      if (meta.deadline - now() <= 0) return;
+      $('#send').disabled = true;
+      try {
+        await set(ref(db, `rooms/${code}/answers/${r}/${pid}`), { word: w, t: serverTimestamp() });
+        localStorage.setItem(ansKey(r), w);
+        render();
+      } catch (e) { console.error(e); $('#send').disabled = false; }
+    };
+    $('#send').onclick = send;
+    $('#word').onkeydown = e => { if (e.key === 'Enter') send(); };
+    $('#word').focus();
+  }
+  if (st === 'results' || st === 'ended') showResults(r);
+  tick();
+}
+
+async function showResults(round) {
+  if (round < 1) return;
+  if (!resultsCache[code + round]) resultsCache[code + round] = (await get(ref(db, `rooms/${code}/results/${round}`))).val() || {};
+  const res = resultsCache[code + round];
+  const el = $('#res');
+  if (!el || meta.round !== round) return;
+  const groups = res.groups || [];
+  const mine = myAnswer(round);
+  const gi = res.who ? res.who[pid] : undefined;
+  const myGroup = gi !== undefined ? groups[gi] : null;
+  const struck = res.struck && res.struck[pid];
+  const out = res.out && res.out[pid];
+  let outcome = '';
+  if (meta.state === 'results') {
+    if (me.out && !out) {
+      outcome = `<div class="card center"><p>You're watching this game. 👀</p></div>`;
+    } else if (struck) {
+      const why = myGroup && myGroup.n > 1
+        ? `${myGroup.n} people said <b>“${esc(myGroup.label)}”</b>`
+        : (mine ? `Your teacher gave you a strike for <b>“${esc(mine)}”</b>` : 'No answer in time');
+      outcome = `<div class="outcome bad"><div class="big-emoji">${out ? '😵' : '❌'}</div>
+        <h2>${out ? "You're out!" : 'Strike!'}</h2><p>${why}</p></div>`;
+    } else {
+      outcome = `<div class="outcome good"><div class="big-emoji">✅</div><h2>Safe!</h2>
+        <p>${mine ? `<b>“${esc(mine)}”</b> — ` : ''}nobody else said it.</p></div>`;
+    }
+  }
+  const dups = groups.filter(g => g.n > 1);
+  el.innerHTML = outcome + `<div class="card"><h3>Round ${round}: ${esc(res.topic)}</h3>
+    ${dups.length ? `<p class="muted">Repeated words:</p><ul class="list">${dups.map(g =>
+      `<li><b>${esc(g.label)}</b> <span style="color:var(--bad);font-weight:800">×${g.n}</span></li>`).join('')}</ul>`
+      : '<p>No repeated words this round!</p>'}
+    ${meta.state === 'results' ? '<p class="muted">Wait for the next round…</p>' : ''}</div>`;
+}
+
+function tick() {
+  if (!meta || meta.state !== 'answering') return;
+  const rem = meta.deadline - now();
+  const t = $('#timer');
+  if (t) { t.textContent = Math.max(0, Math.ceil(rem / 1000)); t.classList.toggle('low', rem < 5000); }
+  if (rem <= 0 && $('#send')) { $('#send').disabled = true; $('#word').disabled = true; $('#send').textContent = "Time's up"; }
+}
+setInterval(tick, 200);
+
+// ---------- start ----------
+(async () => {
+  const c = (params.get('room') || '').toUpperCase();
+  const p = c && localStorage.getItem('dsst_pid_' + c);
+  if (c && p) {
+    try {
+      if ((await get(ref(db, `rooms/${c}/players/${p}`))).exists()) return enterRoom(c, p);
+    } catch (e) { console.error(e); }
+  }
+  joinScreen();
+})();
+</script>
+</body>
+</html>

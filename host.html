@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Don't Say the Same Thing – Host</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+</head>
+<body>
+<div id="app"><p class="muted">Loading…</p></div>
+
+<script type="module">
+import { firebaseConfig } from './config.js';
+import { groupItems, mergeGroups, computeStrikes } from './grouping.js';
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
+import { getDatabase, ref, set, get, update, remove, onValue, serverTimestamp }
+  from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js';
+
+const app = document.getElementById('app');
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+if (!firebaseConfig || String(firebaseConfig.apiKey).startsWith('PASTE')) {
+  app.innerHTML = `<div class="card narrow center"><h2>Almost ready</h2>
+    <p>Open <b>config.js</b> and paste your Firebase settings (see SETUP.md, step 3).</p></div>`;
+  throw new Error('config missing');
+}
+
+const db = getDatabase(initializeApp(firebaseConfig));
+let offset = 0;
+onValue(ref(db, '.info/serverTimeOffset'), s => { offset = s.val() || 0; });
+const now = () => Date.now() + offset;
+
+const TOPICS = ['Fruits','Animals','Colors','Sports','Things in a kitchen','Jobs','Countries','Breakfast foods',
+  'Things in a classroom','Weather words','Body parts','Vegetables','Drinks','Things that are red','Transportation',
+  'Clothes','Musical instruments','School subjects','Hobbies','Places in a town','Things at the beach','Insects',
+  'Sea animals','Family members','Desserts','Things in a bedroom','Feelings','Action verbs','Things that are cold',
+  'Things that fly','Japanese foods','Cities','Things you can open','Things in a bag','Zoo animals',
+  'Things at a birthday party','Things that are round','Words that start with S','Words to describe people',
+  'Things in winter','Things in summer','Pets','Shapes','Things in a park','Kitchen tools','Toys',
+  'Things that make noise','Things you can read','Things in a convenience store','Things that are yellow'];
+const usedTopics = new Set();
+
+let code = null, meta = null, players = {}, answers = {};
+let answersRound = null, answersUnsub = null;
+let shownKey = null, topicDraft = '', review = null, ending = false;
+
+const joinUrl = () => new URL('index.html?room=' + code, location.href).href;
+const alivePlayers = () => Object.entries(players).filter(([, p]) => !p.out);
+const mref = () => ref(db, `rooms/${code}/meta`);
+
+// ---------- start / create ----------
+function startScreen() {
+  const saved = localStorage.getItem('dsst_host_room');
+  app.innerHTML = `<div class="card narrow center">
+    <h1>Don't Say the Same Thing</h1><p class="muted">Host screen</p>
+    <button id="create" class="btn big block">Create a new room</button>
+    ${saved ? `<button id="resume" class="btn ghost block">Resume room ${esc(saved)}</button>` : ''}
+  </div>`;
+  $('#create').onclick = createRoom;
+  if (saved) $('#resume').onclick = () => openRoom(saved);
+}
+
+async function createRoom() {
+  const L = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  let c;
+  for (let i = 0; i < 20; i++) {
+    c = Array.from({ length: 4 }, () => L[Math.floor(Math.random() * L.length)]).join('');
+    if (!(await get(ref(db, `rooms/${c}/meta`))).exists()) break;
+  }
+  await set(ref(db, `rooms/${c}/meta`), {
+    state: 'lobby', round: 0, topic: '', deadline: 0, created: serverTimestamp(),
+    settings: { maxStrikes: 3, seconds: 20, blankStrike: true, firstSafe: false }
+  });
+  localStorage.setItem('dsst_host_room', c);
+  openRoom(c);
+}
+
+function openRoom(c) {
+  code = c;
+  app.innerHTML = `<header class="bar">
+      <div><span class="muted">Room</span> <span class="code">${esc(c)}</span></div>
+      <div class="muted" style="word-break:break-all">${esc(joinUrl())}</div>
+      <div><b id="aliveN">0</b> still playing · <span id="totalN">0</span> joined</div>
+    </header><main id="main"></main>`;
+  onValue(mref(), s => {
+    meta = s.val();
+    if (!meta) { localStorage.removeItem('dsst_host_room'); startScreen(); return; }
+    onMeta();
+  });
+  onValue(ref(db, `rooms/${c}/players`), s => { players = s.val() || {}; updatePlayers(); updateDynamic(); });
+}
+
+function onMeta() {
+  if (meta.round !== answersRound) {
+    if (answersUnsub) answersUnsub();
+    answersRound = meta.round; answers = {};
+    answersUnsub = onValue(ref(db, `rooms/${code}/answers/${meta.round}`), s => { answers = s.val() || {}; updateDynamic(); });
+  }
+  const key = meta.state + '|' + meta.round;
+  if (key !== shownKey) { shownKey = key; renderMain(); }
+  updateDynamic();
+}
+
+// ---------- reusable pieces ----------
+function settingsHTML() {
+  const s = meta.settings;
+  return `<section class="card"><h2>Rules</h2><div class="row">
+    <label style="flex:1">Strikes to be out <input type="number" id="sMax" min="1" max="10" value="${s.maxStrikes}"></label>
+    <label style="flex:1">Seconds per round <input type="number" id="sSec" min="5" max="180" value="${s.seconds}"></label></div>
+    <label><input type="checkbox" id="sBlank" ${s.blankStrike ? 'checked' : ''}> No answer in time = strike</label>
+    <label><input type="checkbox" id="sFirst" ${s.firstSafe ? 'checked' : ''}> The <i>first</i> student to send a repeated word is safe</label>
+  </section>`;
+}
+function bindSettings() {
+  const save = () => update(ref(db, `rooms/${code}/meta/settings`), {
+    maxStrikes: Math.max(1, +$('#sMax').value || 3),
+    seconds: Math.max(5, +$('#sSec').value || 20),
+    blankStrike: $('#sBlank').checked, firstSafe: $('#sFirst').checked
+  });
+  ['#sMax', '#sSec', '#sBlank', '#sFirst'].forEach(id => $(id).onchange = save);
+}
+function topicHTML(label) {
+  return `<section class="card"><h2>Next topic</h2><div class="row">
+    <input id="topic" placeholder="Type a topic, e.g. Fruits" value="${esc(topicDraft)}" autocomplete="off">
+    <button id="rand" class="btn ghost">🎲 Random</button>
+    <button id="go" class="btn big">${label}</button></div></section>`;
+}
+function bindTopic() {
+  const t = $('#topic');
+  t.oninput = () => topicDraft = t.value;
+  t.onkeydown = e => { if (e.key === 'Enter') startRound(); };
+  $('#rand').onclick = () => {
+    let pool = TOPICS.filter(x => !usedTopics.has(x));
+    if (!pool.length) { usedTopics.clear(); pool = TOPICS; }
+    t.value = topicDraft = pool[Math.floor(Math.random() * pool.length)];
+  };
+  $('#go').onclick = startRound;
+}
+
+// ---------- main screens ----------
+function renderMain() {
+  const main = $('#main');
+  const st = meta.state;
+  if (st === 'lobby') {
+    main.innerHTML = `<div class="grid2">
+      <section class="card center"><h2>Students join here</h2>
+        <div class="url">${esc(joinUrl())}</div><div id="qr"></div>
+        <p class="muted" style="margin:0">Room code</p><span class="code huge">${esc(code)}</span></section>
+      <section class="card"><h2>Players (<span id="pcount">0</span>)</h2>
+        <p class="muted">Tap a name to remove it.</p><div id="plist" class="chips"></div></section>
+    </div>${settingsHTML()}${topicHTML('Start round 1 ▶')}`;
+    if (window.QRCode) new QRCode($('#qr'), { text: joinUrl(), width: 240, height: 240 });
+    bindSettings(); bindTopic();
+  } else if (st === 'answering') {
+    main.innerHTML = `<section class="card center stage">
+      <div class="muted">Round ${meta.round}</div>
+      <div class="topic">${esc(meta.topic)}</div>
+      <div id="timer" class="timer">–</div>
+      <div class="progress"><div id="bar" style="width:100%"></div></div>
+      <p style="font-size:1.3rem"><b id="answered">0</b> / <span id="alive2">0</span> answered</p>
+      <button id="endnow" class="btn ghost">End round now</button></section>`;
+    $('#endnow').onclick = () => update(mref(), { deadline: now() });
+  } else if (st === 'review') {
+    main.innerHTML = `<section class="card center"><h2>Checking answers…</h2></section>`;
+    buildReview();
+  } else if (st === 'results') {
+    main.innerHTML = `<section class="card" id="summary"><p class="muted">Loading results…</p></section>
+      <section class="card"><h2>Players</h2><div id="plist" class="chips"></div></section>
+      ${topicHTML(`Start round ${meta.round + 1} ▶`)}${settingsHTML()}
+      <div class="actions"><button id="endgame" class="btn ghost">End game now</button></div>`;
+    bindTopic(); bindSettings(); fillSummary();
+    $('#endgame').onclick = () => {
+      if (!confirm('End the game now? Players with the fewest strikes win.')) return;
+      const alive = alivePlayers();
+      const min = Math.min(...alive.map(([, p]) => p.strikes || 0));
+      const w = alive.filter(([, p]) => (p.strikes || 0) === min);
+      update(mref(), { state: 'ended', winners: w.map(([, p]) => p.name), winnerIds: Object.fromEntries(w.map(([id]) => [id, true])) });
+    };
+  } else if (st === 'ended') {
+    const w = meta.winners || [];
+    main.innerHTML = `<section class="card center"><div class="big-emoji">🏆</div>
+      <h1>${w.length > 1 ? 'Winners' : 'Winner'}: ${w.map(esc).join(', ') || '—'}</h1></section>
+      <section class="card"><h2>Final strikes</h2><div id="plist" class="chips"></div></section>
+      <div class="actions"><button id="newroom" class="btn ghost">New room</button>
+      <button id="again" class="btn big">Play again (same students)</button></div>`;
+    $('#again').onclick = playAgain;
+    $('#newroom').onclick = () => { localStorage.removeItem('dsst_host_room'); location.reload(); };
+  }
+  updatePlayers();
+}
+
+function updatePlayers() {
+  const all = Object.entries(players);
+  const alive = all.filter(([, p]) => !p.out);
+  if ($('#aliveN')) $('#aliveN').textContent = alive.length;
+  if ($('#totalN')) $('#totalN').textContent = all.length;
+  if ($('#pcount')) $('#pcount').textContent = all.length;
+  const list = $('#plist');
+  if (!list || !meta) return;
+  const max = meta.settings.maxStrikes;
+  const lobby = meta.state === 'lobby';
+  all.sort(([, a], [, b]) => (a.out - b.out) || ((a.strikes || 0) - (b.strikes || 0)) || String(a.name).localeCompare(b.name));
+  list.innerHTML = all.map(([id, p]) => `<span class="chip ${p.out ? 'out' : ''} ${p.online === false ? 'off' : ''}" data-pid="${id}"
+      title="${p.online === false ? 'offline' : ''}">${esc(p.name)}${lobby ? '' : `<span class="s">${'✖'.repeat(Math.min(p.strikes || 0, max))}</span>`}</span>`).join('')
+    || '<span class="muted">Nobody yet…</span>';
+  if (lobby) list.querySelectorAll('.chip').forEach(ch => ch.onclick = () => {
+    const p = players[ch.dataset.pid];
+    if (p && confirm(`Remove ${p.name}?`)) remove(ref(db, `rooms/${code}/players/${ch.dataset.pid}`));
+  });
+}
+
+function updateDynamic() {
+  if (!meta || meta.state !== 'answering') return;
+  const alive = alivePlayers();
+  const n = alive.filter(([id]) => answers[id]).length;
+  if ($('#answered')) $('#answered').textContent = n;
+  if ($('#alive2')) $('#alive2').textContent = alive.length;
+  if (alive.length > 0 && n >= alive.length) endRound();
+}
+
+setInterval(() => {
+  if (!meta || meta.state !== 'answering') return;
+  const rem = meta.deadline - now();
+  const t = $('#timer'), b = $('#bar');
+  if (t) { t.textContent = Math.max(0, Math.ceil(rem / 1000)); t.classList.toggle('low', rem < 5000); }
+  if (b) b.style.width = Math.max(0, rem / (meta.settings.seconds * 1000) * 100) + '%';
+  if (rem <= -1200) endRound();   // short grace period for answers still on their way
+}, 200);
+
+async function startRound() {
+  const t = (topicDraft || '').trim();
+  if (!t) { const el = $('#topic'); el.classList.remove('shake'); void el.offsetWidth; el.classList.add('shake'); el.focus(); return; }
+  if (alivePlayers().length < 2 && !confirm('Fewer than 2 players are still in. Start anyway?')) return;
+  usedTopics.add(t);
+  topicDraft = '';
+  await update(mref(), { state: 'answering', round: (meta.round || 0) + 1, topic: t, deadline: now() + meta.settings.seconds * 1000 });
+}
+
+async function endRound() {
+  if (ending || meta.state !== 'answering') return;
+  ending = true;
+  try { await update(mref(), { state: 'review' }); } finally { ending = false; }
+}
+
+// ---------- review (host checks duplicates) ----------
+async function buildReview() {
+  const round = meta.round;
+  const ans = (await get(ref(db, `rooms/${code}/answers/${round}`))).val() || {};
+  const items = [], blanks = [];
+  for (const [pid, p] of alivePlayers()) {
+    const a = ans[pid];
+    const late = a && a.t && a.t > meta.deadline + 3000;
+    if (!a || !String(a.word || '').trim() || late) blanks.push({ pid, name: p.name });
+    else items.push({ pid, name: p.name, word: String(a.word).trim().slice(0, 40), t: a.t || 0 });
+  }
+  const groups = groupItems(items);
+  review = { round, groups, blanks, sel: new Set(), strikes: computeStrikes(groups, blanks, meta.settings) };
+  renderReview();
+}
+
+function renderReview() {
+  if (meta.state !== 'review') return;
+  const r = review;
+  const chip = m => `<span class="chip ${r.strikes.has(m.pid) ? 'struck' : ''}" data-pid="${m.pid}">${esc(m.name)}</span>`;
+  const cards = r.groups.map((g, i) => {
+    const dup = g.members.length > 1;
+    const showOrig = g.originals.length > 1 || g.originals[0].toLowerCase() !== g.label;
+    return `<div class="group ${dup ? 'dup' : ''} ${r.sel.has(i) ? 'sel' : ''}">
+      <label><input type="checkbox" data-g="${i}" ${r.sel.has(i) ? 'checked' : ''}> <b>${esc(g.label)}</b>
+        ${dup ? `<span class="count">×${g.members.length}</span>` : ''}</label>
+      ${showOrig ? `<div class="orig">typed: ${g.originals.map(esc).join(' / ')}</div>` : ''}
+      <div class="chips">${g.members.map(chip).join('')}</div></div>`;
+  }).join('');
+  $('#main').innerHTML = `<section class="card">
+    <h2>Check answers — <span class="hl">${esc(meta.topic)}</span></h2>
+    <p class="muted">Red names get a strike. <b>Tap a name</b> to add or remove a strike.
+      If two groups are really the same word (e.g. a spelling mistake), <b>tick them and press Merge</b> (do this before tapping names).</p>
+    <div class="groups">${cards || '<p class="muted">No answers this round.</p>'}</div>
+    ${r.blanks.length ? `<h3 style="margin-top:18px">No answer</h3><div class="chips">${r.blanks.map(chip).join('')}</div>` : ''}
+    <div class="actions">
+      <button id="merge" class="btn ghost" ${r.sel.size < 2 ? 'disabled' : ''}>Merge ticked groups</button>
+      <button id="confirm" class="btn big">Confirm strikes (${r.strikes.size}) ▶</button></div></section>`;
+  $('#main').querySelectorAll('.chip[data-pid]').forEach(ch => ch.onclick = () => {
+    const id = ch.dataset.pid;
+    r.strikes.has(id) ? r.strikes.delete(id) : r.strikes.add(id);
+    renderReview();
+  });
+  $('#main').querySelectorAll('input[data-g]').forEach(cb => cb.onchange = () => {
+    const i = +cb.dataset.g; cb.checked ? r.sel.add(i) : r.sel.delete(i); renderReview();
+  });
+  $('#merge').onclick = () => {
+    r.groups = mergeGroups(r.groups, r.sel); r.sel = new Set();
+    r.strikes = computeStrikes(r.groups, r.blanks, meta.settings); renderReview();
+  };
+  $('#confirm').onclick = confirmStrikes;
+}
+
+async function confirmStrikes() {
+  $('#confirm').disabled = true;
+  const r = review, max = meta.settings.maxStrikes, u = {};
+  const newlyOut = [];
+  for (const [pid, p] of alivePlayers()) {
+    if (!r.strikes.has(pid)) continue;
+    const ns = (p.strikes || 0) + 1;
+    u[`players/${pid}/strikes`] = ns;
+    if (ns >= max) { u[`players/${pid}/out`] = true; newlyOut.push([pid, p]); }
+  }
+  const outIds = new Set(newlyOut.map(([id]) => id));
+  const aliveAfter = alivePlayers().filter(([id]) => !outIds.has(id));
+  const who = {};
+  r.groups.forEach((g, i) => g.members.forEach(m => who[m.pid] = i));
+  u[`results/${r.round}`] = {
+    topic: meta.topic,
+    groups: r.groups.map(g => ({ label: g.label, n: g.members.length, names: g.members.map(m => m.name) })),
+    blanks: r.blanks.map(b => b.name),
+    who,
+    struck: Object.fromEntries([...r.strikes].map(id => [id, true])),
+    out: Object.fromEntries(newlyOut.map(([id]) => [id, true]))
+  };
+  if (aliveAfter.length <= 1) {
+    const w = aliveAfter.length === 1 ? aliveAfter : newlyOut;   // everyone out at once = joint winners
+    u['meta/state'] = 'ended';
+    u['meta/winners'] = w.map(([, p]) => p.name);
+    u['meta/winnerIds'] = Object.fromEntries(w.map(([id]) => [id, true]));
+  } else u['meta/state'] = 'results';
+  await update(ref(db, `rooms/${code}`), u);
+}
+
+async function fillSummary() {
+  const round = meta.round;
+  const r = (await get(ref(db, `rooms/${code}/results/${round}`))).val() || {};
+  const el = $('#summary');
+  if (!el || meta.state !== 'results' || meta.round !== round) return;
+  const groups = r.groups || [];
+  const dups = groups.filter(g => g.n > 1);
+  const uniques = groups.filter(g => g.n === 1).length;
+  const outNames = Object.keys(r.out || {}).map(id => players[id]?.name).filter(Boolean);
+  el.innerHTML = `<h2>Round ${round} results — <span class="hl">${esc(r.topic)}</span></h2>
+    ${dups.length ? `<h3>Repeated words</h3><ul class="list">${dups.map(g =>
+      `<li><b>${esc(g.label)}</b> <span class="count" style="color:var(--bad)">×${g.n}</span> — ${g.names.map(esc).join(', ')}</li>`).join('')}</ul>`
+      : '<p>No repeated words! 🎉</p>'}
+    <p>✅ ${uniques} unique answer${uniques === 1 ? '' : 's'}${(r.blanks || []).length ? ` · ⏱ No answer: ${r.blanks.map(esc).join(', ')}` : ''}</p>
+    ${outNames.length ? `<p class="err">😵 Out this round: ${outNames.map(esc).join(', ')}</p>` : ''}`;
+}
+
+async function playAgain() {
+  const u = { 'meta/state': 'lobby', 'meta/round': 0, 'meta/topic': '', 'meta/winners': null, 'meta/winnerIds': null, answers: null, results: null };
+  for (const id of Object.keys(players)) { u[`players/${id}/strikes`] = 0; u[`players/${id}/out`] = false; }
+  usedTopics.clear();
+  await update(ref(db, `rooms/${code}`), u);
+}
+
+startScreen();
+</script>
+</body>
+</html>
