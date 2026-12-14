@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Teacher – Classroom Games</title>
+<link rel="stylesheet" href="style.css">
+<style>
+.games{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+.game{display:block;text-decoration:none;color:inherit;background:#fff;border:3px solid var(--line);border-radius:18px;padding:24px;transition:.15s}
+.game:hover{border-color:var(--brand);transform:translateY(-2px)}
+.game .e{font-size:3rem}
+.game h2{margin:.3em 0 .2em}
+.student{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.student code{font-size:1.1rem;background:#fff;border:2px solid var(--line);border-radius:10px;padding:10px 14px;word-break:break-all;flex:1}
+</style>
+</head>
+<body>
+<div id="app">
+  <h1 style="margin-top:20px">🎮 Classroom Games</h1>
+  <p class="muted">Choose a game, then click <b>Create a new room</b>. Each game has its own room code.</p>
+  <div class="games">
+    <a class="game" href="host.html"><div class="e">🗣</div><h2>Don't Say the Same Thing</h2>
+      <p class="muted">Everyone gets a topic. Say a word nobody else says!</p></a>
+    <a class="game" href="fastest-finger-host.html"><div class="e">⚡</div><h2>Fastest Finger</h2>
+      <p class="muted">A word appears. Type the translation fastest to win points.</p></a>
+    <a class="game" href="spelling-bee-host.html"><div class="e">🐝</div><h2>Spelling Bee</h2>
+      <p class="muted">You say a word or sentence. Students spell it. Wrong = strike.</p></a>
+  </div>
+  <section class="card" style="margin-top:20px">
+    <h2>Student link (same for every game)</h2>
+    <div class="student"><code id="slink"></code><button id="copy" class="btn">Copy</button></div>
+  </section>
+</div>
+<script>
+  const link = new URL('./', location.href).href;
+  document.getElementById('slink').textContent = link;
+  document.getElementById('copy').onclick = async e => {
+    try { await navigator.clipboard.writeText(link); e.target.textContent = 'Copied ✓'; }
+    catch { e.target.textContent = 'Select & copy'; }
+  };
+</script>
+</body>
+</html>
