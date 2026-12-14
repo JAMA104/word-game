@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>Vocab Games</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="player">
+<div id="app" style="max-width:520px"><p class="muted">Loading…</p></div>
+
+<script type="module">
+import { firebaseConfig } from './config.js';
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
+import { getDatabase, ref, set, get, push, update, onValue, onDisconnect, serverTimestamp }
+  from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js';
+
+const app = document.getElementById('app');
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+if (!firebaseConfig || String(firebaseConfig.apiKey).startsWith('PASTE')) {
+  app.innerHTML = `<div class="card center"><h2>Not set up yet</h2><p>Ask your teacher.</p></div>`;
+  throw new Error('config missing');
+}
+const db = getDatabase(initializeApp(firebaseConfig));
+let offset = 0;
+onValue(ref(db, '.info/serverTimeOffset'), s => { offset = s.val() || 0; });
+const now = () => Date.now() + offset;
+
+const params = new URLSearchParams(location.search);
+let code = null, pid = null, meta = null, me = null, judge = null, judgeQ = null, judgeUnsub = null;
+let shownKey = null, unsubs = [], finalRank = null;
+const K = s => `vocab_${s}_${code}_${pid}_${meta.gid || 0}_${meta.q}`;          // per-question local keys
+const lastN = () => +(localStorage.getItem(K('n')) || 0);
+const sentWord = () => localStorage.getItem(K('w'));
+const isBee = () => meta.mode === 'bee';
+
+// ---------- join ----------
+function joinScreen(msg) {
+  unsubs.forEach(u => u()); unsubs = [];
+  app.innerHTML = `<div class="card center narrow"><h1>Vocab Game</h1>
+    ${msg ? `<p class="err">${esc(msg)}</p>` : ''}
+    <label>Room code<input id="code" maxlength="4" autocapitalize="characters" autocomplete="off"
+      value="${esc((params.get('room') || '').toUpperCase())}" style="text-transform:uppercase;letter-spacing:.2em;font-weight:800"></label>
+    <label>Your name<input id="name" maxlength="20" autocomplete="off" value="${esc(localStorage.getItem('dsst_name') || '')}"></label>
+    <button id="join" class="btn big block">Join ▶</button></div>`;
+  $('#join').onclick = join;
+  $('#name').onkeydown = e => { if (e.key === 'Enter') join(); };
+  ($('#code').value ? $('#name') : $('#code')).focus();
+}
+
+async function join() {
+  const c = $('#code').value.trim().toUpperCase();
+  const n = $('#name').value.trim().replace(/\s+/g, ' ');
+  if (c.length !== 4) return joinScreen('Please type the 4-letter room code.');
+  if (!n) { $('#name').focus(); return; }
+  $('#join').disabled = true;
+  try {
+    const m = await get(ref(db, `rooms/${c}/meta`));
+    if (!m.exists()) return joinScreen(`Room ${c} not found. Check the code.`);
+    if (m.val().game !== 'vocab') { location.href = 'index.html?room=' + c; return; }
+    localStorage.setItem('dsst_name', n);
+    let p = localStorage.getItem('vocab_pid_' + c);
+    if (p && (await get(ref(db, `rooms/${c}/players/${p}`))).exists()) {
+      await update(ref(db, `rooms/${c}/players/${p}`), { name: n });
+    } else {
+      const r = push(ref(db, `rooms/${c}/players`));
+      p = r.key;
+      await set(r, { name: n, score: 0, strikes: 0, out: false, online: true, joined: serverTimestamp() });
+      localStorage.setItem('vocab_pid_' + c, p);
+    }
+    enterRoom(c, p);
+  } catch (e) { console.error(e); joinScreen('Could not connect. Check your internet and try again.'); }
+}
+
+function enterRoom(c, p) {
+  code = c; pid = p; shownKey = null;
+  history.replaceState(null, '', '?room=' + c);
+  const myRef = ref(db, `rooms/${c}/players/${p}`);
+  unsubs.push(onValue(ref(db, '.info/connected'), s => {
+    if (s.val() === true) {
+      onDisconnect(ref(db, `rooms/${c}/players/${p}/online`)).set(false);
+      get(myRef).then(x => { if (x.exists()) set(ref(db, `rooms/${c}/players/${p}/online`), true); });
+    }
+  }));
+  unsubs.push(onValue(ref(db, `rooms/${c}/meta`), s => {
+    meta = s.val();
+    if (!meta) { localStorage.removeItem('vocab_pid_' + c); return joinScreen('That room has closed.'); }
+    if (meta.q !== judgeQ) {
+      if (judgeUnsub) judgeUnsub();
+      judgeQ = meta.q; judge = null;
+      judgeUnsub = onValue(ref(db, `rooms/${c}/judge/${meta.q}/${p}`), js => { judge = js.val(); render(); });
+      unsubs.push(() => judgeUnsub && judgeUnsub());
+    }
+    if (meta.state !== 'ended') finalRank = null;
+    render();
+  }));
+  unsubs.push(onValue(myRef, s => {
+    me = s.val();
+    if (!me) { localStorage.removeItem('vocab_pid_' + c); return joinScreen('You were removed from the room. You can join again.'); }
+    render();
+  }));
+}
+
+// ---------- screens ----------
+function header() {
+  if (isBee()) {
+    const max = meta.settings.maxStrikes, s = Math.min(me.strikes || 0, max);
+    return `<header class="bar"><b>${esc(me.name)}</b><span class="strikes"><span class="x">${'✖'.repeat(s)}</span><span class="o">${'●'.repeat(max - s)}</span></span></header>`;
+  }
+  return `<header class="bar"><b>${esc(me.name)}</b><span><b>${me.score || 0}</b> pts</span></header>`;
+}
+
+function render() {
+  if (!meta || !me) return;
+  const st = meta.state;
+  const key = [st, meta.gid, meta.q, meta.mode, me.out, me.strikes, me.score, me.name, JSON.stringify(judge), lastN(), !!sentWord(), finalRank].join('|');
+  if (key === shownKey) return;
+  shownKey = key;
+  let body = '';
+  const bee = isBee();
+  const ja2en = meta.settings && meta.settings.dir === 'ja2en';
+
+  if (st === 'ready') {
+    body = `<div class="card center"><div class="big-emoji">👂</div><h2>Get ready!</h2><p>Listen to your teacher.</p></div>`;
+  } else if (st === 'lobby') {
+    body = `<div class="card center"><div class="big-emoji">✅</div><h2>You're in!</h2>
+      <p>${bee ? '🐝 Spelling Bee' : '⚡ Fastest Finger'}</p><p class="muted">Wait for your teacher to start.</p></div>`;
+  } else if (st === 'question') {
+    const top = `<p class="muted">Word ${meta.q}${meta.total ? ' / ' + meta.total : ''}</p>`;
+    if (bee && me.out) {
+      body = `<div class="card center">${top}<div class="big-emoji">👀</div><p>You're out — watch and practise!</p><div id="timer" class="timer">–</div></div>`;
+    } else if (bee && sentWord()) {
+      body = `<div class="card center">${top}<p>You wrote: <b style="font-size:1.5rem">${esc(sentWord())}</b></p>
+        <div id="timer" class="timer">–</div><p class="muted">Waiting for everyone…</p></div>`;
+    } else if (!bee && judge && judge.ok) {
+      body = `<div class="outcome good"><div class="big-emoji">✅</div><h2>Correct!</h2><p>${esc(sentWord() || '')}</p></div>
+        <div class="card center"><div id="timer" class="timer">–</div><p class="muted">Waiting for the others…</p></div>`;
+    } else {
+      const pending = !bee && lastN() > 0 && (!judge || judge.n !== lastN());
+      const wrong = !bee && judge && judge.n === lastN() && !judge.ok && lastN() > 0;
+      body = `<div class="card center">${top}
+        ${bee ? `<div class="topic">👂 Listen!</div><p class="muted">Type what your teacher says.</p>`
+              : `<div class="topic">${esc(meta.prompt)}</div><p class="muted" style="font-size:1.1rem">${ja2en ? 'Type it in English!' : '日本語で書こう！'}</p>`}
+        <div id="timer" class="timer">–</div>
+        ${wrong ? `<p class="err" style="font-size:1.2rem">✖ “${esc(sentWord())}” — try again!</p>` : ''}
+        <input id="word" maxlength="40" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+          placeholder="${bee ? 'Type what you hear' : (ja2en ? 'English' : '日本語')}" style="text-align:center;font-size:1.4rem" ${pending ? 'disabled' : ''}>
+        <button id="send" class="btn big block" ${pending ? 'disabled' : ''}>${pending ? 'Checking…' : 'Send ▶'}</button></div>`;
+    }
+  } else if (st === 'reveal') {
+    const r = meta.reveal || {};
+    let out = '';
+    if (bee) {
+      if (judge && judge.ok) out = `<div class="outcome good"><div class="big-emoji">✅</div><h2>Correct!</h2></div>`;
+      else if (judge && judge.strike) out = `<div class="outcome bad"><div class="big-emoji">${judge.out ? '😵' : '❌'}</div>
+        <h2>${judge.out ? "You're out!" : 'Strike!'}</h2>${sentWord() ? `<p>You wrote: <s>${esc(sentWord())}</s></p>` : '<p>No answer in time</p>'}</div>`;
+    } else {
+      out = judge && judge.ok
+        ? `<div class="outcome good"><div class="big-emoji">${['🥇', '🥈', '🥉'][judge.rank - 1] || '✅'}</div><h2>+${judge.pts} points!</h2>
+            <p>You were #${judge.rank}</p></div>`
+        : `<div class="outcome bad"><div class="big-emoji">😅</div><h2>Not this time</h2></div>`;
+    }
+    body = out + `<div class="card center"><p class="muted" style="margin:0">The answer is</p>
+      <div class="topic" style="color:var(--good)">${esc(r.answer)}</div>
+      <p class="muted">Wait for the next word…</p></div>`;
+  } else if (st === 'ended') {
+    const won = meta.winnerIds && meta.winnerIds[pid];
+    if (!bee && finalRank === null) {
+      finalRank = 0;
+      get(ref(db, `rooms/${code}/players`)).then(s => {
+        const all = Object.values(s.val() || {});
+        finalRank = 1 + all.filter(p => (p.score || 0) > (me.score || 0)).length;
+        render();
+      });
+    }
+    body = `<div class="outcome ${won ? 'good' : ''}" style="${won ? '' : 'background:#fff'}">
+      <div class="big-emoji">${won ? '🏆' : '🎉'}</div><h2>${won ? 'You win!' : 'Game over!'}</h2>
+      ${!bee && finalRank ? `<p style="font-size:1.3rem">You came <b>#${finalRank}</b> with <b>${me.score || 0}</b> points</p>` : ''}
+      <p>${bee ? ((meta.winners || []).length > 1 ? 'Winners' : 'Winner') : 'Top 3'}: <b>${(meta.winners || []).map(esc).join(', ')}</b></p></div>`;
+  }
+  app.innerHTML = header() + body;
+
+  if ($('#send') && !$('#send').disabled) {
+    const send = async () => {
+      const w = $('#word').value.trim().replace(/\s+/g, ' ');
+      if (!w) { $('#word').focus(); return; }
+      if (meta.deadline - now() <= 0) return;
+      const n = lastN() + 1;
+      $('#send').disabled = true;
+      try {
+        await set(ref(db, `rooms/${code}/answers/${meta.q}/${pid}`), { w, t: serverTimestamp(), n });
+        localStorage.setItem(K('n'), n);
+        localStorage.setItem(K('w'), w);
+        render();
+      } catch (e) { console.error(e); $('#send').disabled = false; }
+    };
+    $('#send').onclick = send;
+    $('#word').onkeydown = e => { if (e.key === 'Enter') send(); };
+    $('#word').focus();
+  }
+  tick();
+}
+
+function tick() {
+  if (!meta || meta.state !== 'question') return;
+  const rem = meta.deadline - now();
+  const t = $('#timer');
+  if (t) { t.textContent = Math.max(0, Math.ceil(rem / 1000)); t.classList.toggle('low', rem < 5000); }
+  if (rem <= 0 && $('#send')) { $('#send').disabled = true; $('#word').disabled = true; $('#send').textContent = "Time's up"; }
+}
+setInterval(tick, 200);
+
+(async () => {
+  const c = (params.get('room') || '').toUpperCase();
+  const p = c && localStorage.getItem('vocab_pid_' + c);
+  if (c && p) {
+    try { if ((await get(ref(db, `rooms/${c}/players/${p}`))).exists()) return enterRoom(c, p); } catch (e) { console.error(e); }
+  }
+  joinScreen();
+  if (params.get('autojoin') && c && localStorage.getItem('dsst_name')) join();   // came from the main student link
+})();
+</script>
+</body>
+</html>

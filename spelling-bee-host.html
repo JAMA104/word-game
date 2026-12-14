@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Spelling Bee – Host</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+.modes{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.mode{border:3px solid var(--line);border-radius:14px;padding:14px 16px;cursor:pointer;background:#fff}
+.mode.on{border-color:var(--brand);background:#eef2ff}
+.mode b{font-size:1.2rem}
+select{padding:12px;font-size:1rem;border:2px solid var(--line);border-radius:12px;width:100%;font-family:inherit;background:#fff}
+.wtable{width:100%;border-collapse:collapse;font-size:1rem}
+.wtable th{text-align:left;color:var(--muted);font-weight:600;padding:6px;border-bottom:2px solid var(--line);position:sticky;top:0;background:#fff}
+.wtable td{padding:6px;border-bottom:1px solid var(--line)}
+.wtable td.x{width:36px;text-align:center;cursor:pointer;color:var(--muted)}
+.wtable td.x:hover{color:var(--bad)}
+.scroll{max-height:320px;overflow:auto;border:1px solid var(--line);border-radius:12px}
+.answer{font-size:clamp(2.5rem,7vw,5rem);font-weight:800;color:var(--good);word-break:break-word}
+.board{list-style:none;padding:0;margin:0;counter-reset:r}
+.board li{display:flex;justify-content:space-between;padding:8px 4px;border-bottom:1px solid var(--line);font-size:1.15rem}
+.board li::before{counter-increment:r;content:counter(r) ".";width:2em;color:var(--muted);font-weight:700}
+.board li span:first-of-type{flex:1;font-weight:600}
+.podium{display:flex;justify-content:center;align-items:flex-end;gap:14px;margin:20px 0}
+.podium div{background:#eef2ff;border-radius:14px 14px 0 0;width:180px;text-align:center;padding:12px;font-weight:800}
+.podium .p1{height:200px;background:#ffe9a8}.podium .p2{height:150px}.podium .p3{height:110px}
+.fast{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-top:10px}
+.secret{font-size:1.6rem;text-align:center;letter-spacing:.05em}
+</style>
+</head>
+<body data-mode="bee">
+<div id="app"><p class="muted">Loading…</p></div>
+
+<script type="module">
+import { firebaseConfig } from './config.js';
+import { isCorrect, pointsFor, rowsToWords, rowsToBee, ffQuestion } from './ff-match.js';
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
+import { getDatabase, ref, set, get, update, remove, onValue, serverTimestamp }
+  from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js';
+
+const app = document.getElementById('app');
+const FIXED = document.body.dataset.mode || '';   // 'ff' or 'bee' when this page is for one game only
+const ROOMKEY = 'vocab_host_room' + FIXED;
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+if (!firebaseConfig || String(firebaseConfig.apiKey).startsWith('PASTE')) {
+  app.innerHTML = `<div class="card narrow center"><h2>Almost ready</h2><p>Paste your Firebase settings into <b>config.js</b>.</p></div>`;
+  throw new Error('config missing');
+}
+const db = getDatabase(initializeApp(firebaseConfig));
+let offset = 0;
+onValue(ref(db, '.info/serverTimeOffset'), s => { offset = s.val() || 0; });
+const now = () => Date.now() + offset;
+
+// English | 漢字 | ひらがな | カタカナ | Other answers
+const STARTER = [
+  ['apple', '林檎', 'りんご', ''], ['dog', '犬', 'いぬ', ''], ['cat', '猫', 'ねこ', ''], ['school', '学校', 'がっこう', ''],
+  ['teacher', '先生', 'せんせい', ''], ['friend', '友達', 'ともだち', ''], ['book', '本', 'ほん', ''], ['water', '水', 'みず', ''],
+  ['car', '車', 'くるま', ''], ['train', '電車', 'でんしゃ', ''], ['flower', '花', 'はな', ''], ['mountain', '山', 'やま', ''],
+  ['sea', '海', 'うみ', ''], ['bird', '鳥', 'とり', ''], ['fish', '魚', 'さかな', ''], ['egg', '卵', 'たまご', ''],
+  ['red', '赤', 'あか', ''], ['blue', '青', 'あお', ''], ['spring', '春', 'はる', ''], ['summer', '夏', 'なつ', ''],
+  ['winter', '冬', 'ふゆ', ''], ['library', '図書館', 'としょかん', ''], ['hospital', '病院', 'びょういん', ''],
+  ['birthday', '誕生日', 'たんじょうび', ''], ['television/TV', '', '', 'テレビ'], ['bread', '', '', 'パン'],
+  ['bus', '', '', 'バス'], ['camera', '', '', 'カメラ'], ['pencil', '鉛筆', 'えんぴつ', ''], ['milk', '牛乳', 'ぎゅうにゅう', 'ミルク'],
+  ['eraser', '消しゴム', 'けしごむ', ''], ['toothbrush', '歯ブラシ', 'はぶらし', ''], ['chair', '椅子', 'いす', 'イス'],
+  ['rice', 'ご飯', 'ごはん', 'ライス', 'お米/おこめ']
+].map(([en, kanji, hira, kata, other = '']) => ({ en, kanji, hira, kata, other }));
+
+const load = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v ?? d; } catch { return d; } };
+let ffWords = load('vocab_ff_words', STARTER);
+let beeWords = load('vocab_bee_words', []);
+const saveFF = () => localStorage.setItem('vocab_ff_words', JSON.stringify(ffWords));
+const saveBee = () => localStorage.setItem('vocab_bee_words', JSON.stringify(beeWords));
+
+let code = null, meta = null, players = {}, answers = {}, answersQ = null, answersUnsub = null;
+let shownKey = null, ending = false, judgedN = {}, order = [], cur = null, beeIdx = 0;
+
+const joinUrl = () => new URL('index.html?room=' + code, location.href).href;   // one student link for every game
+const mref = () => ref(db, `rooms/${code}/meta`);
+const allPlayers = () => Object.entries(players);
+const alivePlayers = () => allPlayers().filter(([, p]) => !p.out);
+const isBee = () => meta.mode === 'bee';
+const activePlayers = () => isBee() ? alivePlayers() : allPlayers();
+const saveCur = () => { localStorage.setItem('vocab_cur_' + code, JSON.stringify(cur)); localStorage.setItem('vocab_beeidx_' + code, beeIdx); };
+
+// ---------- start / create ----------
+function startScreen() {
+  const saved = localStorage.getItem(ROOMKEY);
+  app.innerHTML = `<div class="card narrow center"><h1>${FIXED === 'bee' ? '🐝 Spelling Bee' : FIXED === 'ff' ? '⚡ Fastest Finger' : 'Vocab Games'}</h1>
+    <p class="muted">Host screen</p>
+    <button id="create" class="btn big block">Create a new room</button>
+    ${saved ? `<button id="resume" class="btn ghost block">Resume room ${esc(saved)}</button>` : ''}
+</div>`;
+  $('#create').onclick = createRoom;
+  if (saved) $('#resume').onclick = () => openRoom(saved);
+}
+
+async function createRoom() {
+  const L = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  let c;
+  for (let i = 0; i < 20; i++) {
+    c = Array.from({ length: 4 }, () => L[Math.floor(Math.random() * L.length)]).join('');
+    if (!(await get(ref(db, `rooms/${c}/meta`))).exists()) break;
+  }
+  await set(ref(db, `rooms/${c}/meta`), {
+    game: 'vocab', mode: FIXED || 'ff', state: 'lobby', q: 0, total: 0, prompt: '', deadline: 0, created: serverTimestamp(),
+    settings: { seconds: 15, maxStrikes: 3, shuffle: true, dir: 'en2ja' }
+  });
+  localStorage.setItem(ROOMKEY, c);
+  openRoom(c);
+}
+
+function openRoom(c) {
+  code = c;
+  order = load('vocab_order_' + c, []);
+  cur = load('vocab_cur_' + c, null);
+  beeIdx = +(localStorage.getItem('vocab_beeidx_' + c) || 0);
+  app.innerHTML = `<header class="bar">
+      <div><span class="muted">Room</span> <span class="code">${esc(c)}</span></div>
+      <div class="muted" style="word-break:break-all">${esc(joinUrl())}</div>
+      <div><span id="modeName"></span> · <b id="totalN">0</b> players</div>
+    </header><main id="main"></main>`;
+  onValue(mref(), s => {
+    meta = s.val();
+    if (!meta) { localStorage.removeItem(ROOMKEY); startScreen(); return; }
+    onMeta();
+  });
+  onValue(ref(db, `rooms/${c}/players`), s => { players = s.val() || {}; updatePlayers(); updateLive(); });
+}
+
+function onMeta() {
+  $('#modeName').textContent = isBee() ? '🐝 Spelling Bee' : '⚡ Fastest Finger';
+  if (meta.q !== answersQ) {
+    if (answersUnsub) answersUnsub();
+    answersQ = meta.q; answers = {}; judgedN = {};
+    answersUnsub = onValue(ref(db, `rooms/${code}/answers/${meta.q}`), s => { answers = s.val() || {}; judgeLive(); updateLive(); });
+  }
+  const key = [meta.state, meta.q, meta.state === 'lobby' ? meta.mode + (meta.settings.dir || '') : ''].join('|');
+  if (key !== shownKey) { shownKey = key; renderMain(); }
+  updateLive();
+}
+
+// ---------- spreadsheet helpers ----------
+async function readSheet(file) {
+  const buf = await file.arrayBuffer();
+  if (/\.(csv|txt|tsv)$/i.test(file.name)) {
+    let text;
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { text = new TextDecoder('shift_jis').decode(buf); }
+    text = text.replace(/^﻿/, '');
+    return text.split(/\r?\n/).map(l => l.split(/\t|,/));
+  }
+  if (!window.XLSX) throw new Error('Excel reader not loaded – check your internet.');
+  const wb = XLSX.read(buf, { type: 'array' });
+  return XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
+}
+function downloadTemplate(bee) {
+  if (!window.XLSX) return alert('Excel tools not loaded – check your internet.');
+  const rows = bee
+    ? [['Word or sentence'], ['apple'], ['beautiful'], ['I like dogs.'], ['Where is the station?']]
+    : [['English', '漢字', 'ひらがな', 'カタカナ', 'Other answers'], ['apple', '林檎', 'りんご', 'リンゴ', ''],
+       ['school', '学校', 'がっこう', '', ''], ['eraser', '消しゴム', 'けしごむ', '', ''], ['television/TV', '', '', 'テレビ', ''],
+       ['milk', '牛乳', 'ぎゅうにゅう', 'ミルク', ''], ['rice', 'ご飯', 'ごはん', 'ライス', 'お米/おこめ']];
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  ws['!cols'] = bee ? [{ wch: 40 }] : [{ wch: 18 }, { wch: 12 }, { wch: 16 }, { wch: 14 }, { wch: 22 }];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Words');
+  XLSX.writeFile(wb, bee ? 'spelling-bee-template.xlsx' : 'fastest-finger-template.xlsx');
+}
+
+// ---------- lobby ----------
+function lobbyHTML() {
+  const s = meta.settings, bee = isBee();
+  const listCard = bee ? `
+    <section class="card"><h2>Word list <span class="muted">(optional · <span id="wcount">0</span>)</span></h2>
+      <p class="muted">One word <b>or sentence</b> per row. You say it, students type it. You can also type a new word during the game.
+        Excel: put them in column A.</p>
+      <div class="row" style="margin-bottom:10px"><input id="addB" placeholder="e.g. beautiful  /  I like dogs.">
+        <button id="addBtn" class="btn ghost">＋ Add</button></div>
+      <div class="scroll"><table class="wtable" id="wt"></table></div>
+      ${toolRow()}</section>`
+  : `
+    <section class="card"><h2>Word list (<span id="wcount">0</span> words)</h2>
+      <p class="muted">Excel columns: <b>English | 漢字 | ひらがな | カタカナ | Other answers</b>. Fill in any columns you like —
+        <b>every filled-in column counts as correct</b> (mixed words like 消しゴム are fine). Put extra answers in
+        <i>Other answers</i>, separated by <code>/</code> or <code>、</code>. Several English answers: <code>TV/television</code>.</p>
+      <div class="row" style="margin-bottom:10px">
+        <input id="aEn" placeholder="English" style="min-width:110px"><input id="aKa" placeholder="漢字" style="min-width:90px">
+        <input id="aHi" placeholder="ひらがな" style="min-width:90px"><input id="aKt" placeholder="カタカナ" style="min-width:90px">
+        <input id="aOt" placeholder="Other (お米/めし)" style="min-width:110px">
+        <button id="addBtn" class="btn ghost">＋ Add</button></div>
+      <div class="scroll"><table class="wtable" id="wt"></table></div>
+      ${toolRow()}</section>`;
+  return `<div class="grid2">
+    <section class="card center"><h2>Students join here</h2>
+      <div class="url">${esc(joinUrl())}</div><div id="qr"></div>
+      <p class="muted" style="margin:0">Room code</p><span class="code huge">${esc(code)}</span></section>
+    <section class="card"><h2>Players (<span id="pcount">0</span>)</h2>
+      <p class="muted">Tap a name to remove it.</p><div id="plist" class="chips"></div></section></div>
+  <section class="card"><h2>${FIXED ? 'Settings' : 'Game'}</h2><div class="modes" ${FIXED ? 'hidden' : ''}>
+    <div class="mode ${bee ? '' : 'on'}" data-mode="ff"><b>⚡ Fastest Finger</b><br>
+      <span class="muted">A word appears. Students type the translation. Faster = more points. Wrong? Try again!</span></div>
+    <div class="mode ${bee ? 'on' : ''}" data-mode="bee"><b>🐝 Spelling Bee</b><br>
+      <span class="muted">You say a word or sentence. Students type it. One try. Wrong = strike.</span></div></div>
+    <div class="row" style="margin-top:12px">
+      <label style="flex:1">Seconds per word <input type="number" id="sSec" min="5" max="180" value="${s.seconds}"></label>
+      ${bee ? `<label style="flex:1">Strikes to be out <input type="number" id="sMax" min="1" max="10" value="${s.maxStrikes}"></label>`
+            : `<label style="flex:1">Direction <select id="sDir">
+                 <option value="en2ja" ${s.dir !== 'ja2en' ? 'selected' : ''}>Show English → type Japanese</option>
+                 <option value="ja2en" ${s.dir === 'ja2en' ? 'selected' : ''}>Show Japanese → type English</option></select></label>`}</div>
+    <label><input type="checkbox" id="sShuf" ${s.shuffle ? 'checked' : ''}> Shuffle the word order</label></section>
+  ${listCard}
+  <div class="actions"><button id="go" class="btn big">Start game ▶</button></div>`;
+}
+const toolRow = () => `<div class="row" style="margin-top:10px">
+  <label class="btn ghost" style="margin:0;font-weight:700">📂 Upload Excel / CSV<input type="file" id="file" accept=".xlsx,.xls,.csv,.txt,.tsv" hidden></label>
+  <button id="tmpl" class="btn ghost">⬇ Download Excel template</button>
+  ${isBee() ? '' : '<button id="starter" class="btn ghost">Starter list</button>'}
+  <button id="clear" class="btn ghost">Clear</button>
+  <span id="wmsg" class="muted"></span></div>`;
+
+function renderTable() {
+  const t = $('#wt'); if (!t) return;
+  if (isBee()) {
+    $('#wcount').textContent = beeWords.length;
+    t.innerHTML = `<tr><th>#</th><th>Word or sentence</th><th></th></tr>` +
+      (beeWords.map((w, i) => `<tr><td>${i + 1}</td><td>${esc(w)}</td><td class="x" data-i="${i}">✕</td></tr>`).join('')
+       || `<tr><td colspan="3" class="muted">No list — that's fine, you can type each word during the game.</td></tr>`);
+  } else {
+    $('#wcount').textContent = ffWords.length;
+    t.innerHTML = `<tr><th>English</th><th>漢字</th><th>ひらがな</th><th>カタカナ</th><th>Other answers</th><th></th></tr>` +
+      (ffWords.map((w, i) => `<tr><td>${esc(w.en)}</td><td>${esc(w.kanji)}</td><td>${esc(w.hira)}</td><td>${esc(w.kata)}</td>
+        <td>${esc(w.other || '')}</td><td class="x" data-i="${i}">✕</td></tr>`).join('') || `<tr><td colspan="6" class="muted">No words yet.</td></tr>`);
+  }
+  t.querySelectorAll('.x').forEach(x => x.onclick = () => {
+    if (isBee()) { beeWords.splice(+x.dataset.i, 1); saveBee(); } else { ffWords.splice(+x.dataset.i, 1); saveFF(); }
+    renderTable();
+  });
+}
+
+function bindLobby() {
+  if (window.QRCode) new QRCode($('#qr'), { text: joinUrl(), width: 240, height: 240 });
+  document.querySelectorAll('.mode').forEach(m => m.onclick = () => update(mref(), { mode: m.dataset.mode }));
+  const saveS = () => {
+    const u = { seconds: Math.max(5, +$('#sSec').value || 15), shuffle: $('#sShuf').checked };
+    if ($('#sMax')) u.maxStrikes = Math.max(1, +$('#sMax').value || 3);
+    if ($('#sDir')) u.dir = $('#sDir').value;
+    update(ref(db, `rooms/${code}/meta/settings`), u);
+  };
+  ['#sSec', '#sMax', '#sDir', '#sShuf'].forEach(id => { if ($(id)) $(id).onchange = saveS; });
+  renderTable();
+  const msg = t => { $('#wmsg').textContent = t; };
+  if (isBee()) {
+    const add = () => { const v = $('#addB').value.trim(); if (!v) return; beeWords.push(v); saveBee(); $('#addB').value = ''; renderTable(); $('#addB').focus(); };
+    $('#addBtn').onclick = add; $('#addB').onkeydown = e => { if (e.key === 'Enter') add(); };
+  } else {
+    const ids = ['#aEn', '#aKa', '#aHi', '#aKt', '#aOt'];
+    const add = () => {
+      const [en, kanji, hira, kata, otherRaw] = ids.map(i => $(i).value.trim());
+      const other = otherRaw.split(/[\/／、,，;；]/).map(x => x.trim()).filter(Boolean).join('/');
+      if (!en || !(kanji || hira || kata || other)) return msg('⚠️ Type the English and at least one Japanese answer.');
+      ffWords.push({ en, kanji, hira, kata, other }); saveFF(); ids.forEach(i => $(i).value = ''); $('#aEn').focus(); msg(''); renderTable();
+    };
+    $('#addBtn').onclick = add;
+    ids.forEach(i => $(i).onkeydown = e => { if (e.key === 'Enter') add(); });
+    $('#starter').onclick = () => { ffWords = STARTER.map(w => ({ ...w })); saveFF(); renderTable(); };
+  }
+  $('#clear').onclick = () => {
+    if (!confirm('Clear the word list?')) return;
+    if (isBee()) { beeWords = []; saveBee(); } else { ffWords = []; saveFF(); }
+    renderTable();
+  };
+  $('#tmpl').onclick = () => downloadTemplate(isBee());
+  $('#file').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    try {
+      const rows = await readSheet(f);
+      if (isBee()) {
+        const w = rowsToBee(rows);
+        if (!w.length) return msg('⚠️ No words found. Put one word or sentence per row in column A.');
+        beeWords = w; saveBee(); msg(`✅ Loaded ${w.length} from ${f.name}`);
+      } else {
+        const w = rowsToWords(rows);
+        if (!w.length) return msg('⚠️ No words found. Columns: English | 漢字 | ひらがな | カタカナ | Other answers');
+        ffWords = w; saveFF(); msg(`✅ Loaded ${w.length} words from ${f.name}`);
+      }
+      renderTable();
+    } catch (err) { console.error(err); msg('⚠️ Could not read that file. Try saving it as .xlsx or .csv.'); }
+    e.target.value = '';
+  };
+  $('#go').onclick = startGame;
+}
+
+async function startGame() {
+  if (allPlayers().length < 1 && !confirm('Nobody has joined yet. Start anyway?')) return;
+  if (isBee()) {
+    order = beeWords.map((_, i) => i);
+  } else {
+    if (!ffWords.length) { $('#wmsg').textContent = '⚠️ Add some words first.'; return; }
+    order = ffWords.map((_, i) => i);
+  }
+  if (meta.settings.shuffle) for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; }
+  localStorage.setItem('vocab_order_' + code, JSON.stringify(order));
+  beeIdx = 0; saveCur();
+  const gid = Date.now();   // new id each game, so students' phones forget answers from the last game
+  if (isBee()) await update(mref(), { total: 0, q: 0, gid, state: 'ready', reveal: null });
+  else { await update(mref(), { total: order.length, q: 0, gid }); nextFF(); }
+}
+
+async function nextFF() {
+  const q = (meta.q || 0) + 1;
+  if (q > order.length) return finishGame();
+  const w = ffWords[order[q - 1]];
+  if (!w) return finishGame();
+  cur = ffQuestion(w, meta.settings.dir); saveCur();
+  await update(mref(), { state: 'question', q, prompt: cur.prompt, deadline: now() + meta.settings.seconds * 1000, reveal: null });
+}
+
+async function startBeeWord(word) {
+  word = word.trim();
+  if (!word) return;
+  cur = { prompt: '', answers: [word], show: word };
+  beeIdx++; saveCur();
+  await update(mref(), { state: 'question', q: (meta.q || 0) + 1, prompt: '', deadline: now() + meta.settings.seconds * 1000, reveal: null });
+}
+
+// ---------- screens ----------
+function renderMain() {
+  const main = $('#main'), st = meta.state;
+  if (st === 'lobby') { main.innerHTML = lobbyHTML(); bindLobby(); }
+  else if (st === 'ready') {
+    const next = beeWords[order[beeIdx]] || '';
+    main.innerHTML = `<section class="card center"><h2>🐝 Word ${(meta.q || 0) + 1}</h2>
+      <p class="muted">The word is hidden so the class can't see it. Hold 👁 to check it, or type a different word.</p>
+      <input id="secret" type="password" class="secret" value="${esc(next)}" placeholder="Type the word or sentence you will say" autocomplete="off">
+      <div class="row" style="justify-content:center;margin-top:12px">
+        <button id="peek" class="btn ghost">👁 Hold to see</button>
+        ${beeWords.length ? `<button id="skip" class="btn ghost">Skip ⏭</button>` : ''}
+        <button id="startW" class="btn big">Start ▶</button></div>
+      <p class="muted" style="margin-top:14px">Press Start, then say the word clearly. ${beeWords.length ? `(${Math.max(0, beeWords.length - beeIdx)} left in your list)` : ''}</p></section>
+      <section class="card"><h2>Players</h2><div id="lb"></div></section>
+      <div class="actions"><button id="finish" class="btn ghost">End game</button></div>`;
+    const sec = $('#secret'), pk = $('#peek');
+    const show = () => sec.type = 'text', hide = () => sec.type = 'password';
+    pk.onpointerdown = show; pk.onpointerup = hide; pk.onpointerleave = hide;
+    if ($('#skip')) $('#skip').onclick = () => { beeIdx++; saveCur(); sec.value = beeWords[order[beeIdx]] || ''; };
+    $('#startW').onclick = () => { if (!sec.value.trim()) { sec.focus(); return; } startBeeWord(sec.value); };
+    sec.onkeydown = e => { if (e.key === 'Enter') $('#startW').click(); };
+    $('#finish').onclick = () => { if (confirm('End the game now?')) finishGame(); };
+    if (!sec.value) sec.focus();
+  }
+  else if (st === 'question') {
+    const bee = isBee();
+    main.innerHTML = `<section class="card center stage">
+      <div class="muted">Word ${meta.q}${meta.total ? ` / ${meta.total}` : ''}</div>
+      ${bee ? `<div class="topic">🗣 Say the word now!</div>
+          <div class="row" style="justify-content:center"><button id="peek" class="btn ghost">👁 Hold to see</button></div>
+          <div id="peekBox" class="answer" style="min-height:1.2em;font-size:2.5rem"></div>`
+        : `<div class="topic">${esc(meta.prompt)}</div>
+           <div class="muted" style="font-size:1.3rem">${meta.settings.dir === 'ja2en' ? 'Type it in English' : '日本語で書こう！'}</div>`}
+      <div id="timer" class="timer">–</div>
+      <div class="progress"><div id="bar" style="width:100%"></div></div>
+      <p style="font-size:1.3rem" id="liveTxt"></p>
+      <div id="fast" class="fast"></div>
+      <button id="endnow" class="btn ghost" style="margin-top:12px">End now</button></section>`;
+    $('#endnow').onclick = () => update(mref(), { deadline: now() });
+    if (bee) {
+      const pk = $('#peek'), box = $('#peekBox');
+      pk.onpointerdown = () => box.textContent = cur?.show || '';
+      pk.onpointerup = pk.onpointerleave = () => box.textContent = '';
+    }
+  } else if (st === 'reveal') {
+    const r = meta.reveal || {}, bee = isBee();
+    const last = bee ? r.gameOver : meta.q >= meta.total;
+    main.innerHTML = `<section class="card center">
+        <div class="muted">Word ${meta.q}${meta.total ? ` / ${meta.total}` : ''}${!bee ? ` · ${esc(meta.prompt)}` : ''}</div>
+        <div class="answer">${esc(r.answer || '')}</div>
+        <p style="font-size:1.3rem">✅ ${r.correct || 0} of ${r.of || 0} correct</p>
+        ${!bee && (r.top || []).length ? `<h3>⚡ Fastest</h3><div class="fast">${r.top.map((t, i) =>
+          `<span class="chip">${['🥇', '🥈', '🥉'][i] || ''} ${esc(t.name)} +${t.pts}</span>`).join('')}</div>` : ''}
+        ${bee && (r.outNames || []).length ? `<p class="err">😵 Out: ${r.outNames.map(esc).join(', ')}</p>` : ''}
+      </section>
+      <section class="card"><h2>${bee ? 'Players' : 'Leaderboard'}</h2><div id="lb"></div></section>
+      <div class="actions"><button id="finish" class="btn ghost">End game</button>
+        <button id="next" class="btn big">${last ? 'See the winner 🏆' : 'Next word ▶'}</button></div>`;
+    $('#next').onclick = () => last ? finishGame() : (bee ? update(mref(), { state: 'ready' }) : nextFF());
+    $('#finish').onclick = () => { if (confirm('End the game now?')) finishGame(); };
+  } else if (st === 'ended') {
+    main.innerHTML = `<section class="card center"><div class="big-emoji">🏆</div><div id="win"></div></section>
+      <section class="card"><h2>${isBee() ? 'Players' : 'Final scores'}</h2><div id="lb"></div></section>
+      <div class="actions"><button id="newroom" class="btn ghost">New room</button>
+        <button id="again" class="btn big">Play again (same students)</button></div>`;
+    $('#again').onclick = playAgain;
+    $('#newroom').onclick = () => { localStorage.removeItem(ROOMKEY); location.reload(); };
+  }
+  updatePlayers();
+}
+
+function sortedByScore() {
+  return allPlayers().sort(([, a], [, b]) => (b.score || 0) - (a.score || 0) || String(a.name).localeCompare(b.name));
+}
+
+function updatePlayers() {
+  if ($('#totalN')) $('#totalN').textContent = allPlayers().length;
+  if ($('#pcount')) $('#pcount').textContent = allPlayers().length;
+  if (!meta) return;
+  const pl = $('#plist');
+  if (pl) {
+    pl.innerHTML = allPlayers().map(([id, p]) => `<span class="chip ${p.online === false ? 'off' : ''}" data-pid="${id}">${esc(p.name)}</span>`).join('')
+      || '<span class="muted">Nobody yet…</span>';
+    pl.querySelectorAll('.chip').forEach(ch => ch.onclick = () => {
+      const p = players[ch.dataset.pid];
+      if (p && confirm(`Remove ${p.name}?`)) remove(ref(db, `rooms/${code}/players/${ch.dataset.pid}`));
+    });
+  }
+  const lb = $('#lb');
+  if (lb) {
+    if (isBee()) {
+      const max = meta.settings.maxStrikes;
+      const ps = allPlayers().sort(([, a], [, b]) => (a.out - b.out) || ((a.strikes || 0) - (b.strikes || 0)) || String(a.name).localeCompare(b.name));
+      lb.innerHTML = `<div class="chips">${ps.map(([, p]) => `<span class="chip ${p.out ? 'out' : ''}">${esc(p.name)}<span class="s">${'✖'.repeat(Math.min(p.strikes || 0, max))}</span></span>`).join('') || '<span class="muted">No players</span>'}</div>`;
+    } else {
+      lb.innerHTML = `<ol class="board">${sortedByScore().slice(0, 10).map(([, p]) => `<li><span>${esc(p.name)}</span><span><b>${p.score || 0}</b> pts</span></li>`).join('')}</ol>`;
+    }
+  }
+  const win = $('#win');
+  if (win && meta.state === 'ended') {
+    if (isBee()) {
+      const w = meta.winners || [];
+      win.innerHTML = `<h1>${w.length > 1 ? 'Winners' : 'Winner'}: ${w.map(esc).join(', ') || '—'}</h1>`;
+    } else {
+      const top = sortedByScore().slice(0, 3);
+      const cell = (i, cls) => top[i] ? `<div class="${cls}">${['🥇', '🥈', '🥉'][i]}<br>${esc(top[i][1].name)}<br>${top[i][1].score || 0} pts</div>` : '';
+      win.innerHTML = `<div class="podium">${cell(1, 'p2')}${cell(0, 'p1')}${cell(2, 'p3')}</div>`;
+    }
+  }
+}
+
+// Fastest Finger: tell each student right away if a try was wrong, so they can try again.
+function judgeLive() {
+  if (!meta || meta.state !== 'question' || isBee() || !cur) return;
+  const u = {};
+  for (const [pid, a] of Object.entries(answers)) {
+    if (!a || judgedN[pid] === a.n) continue;
+    judgedN[pid] = a.n;
+    u[`judge/${meta.q}/${pid}`] = { ok: isCorrect(a.w, cur.answers), n: a.n || 0 };
+  }
+  if (Object.keys(u).length) update(ref(db, `rooms/${code}`), u);
+}
+
+function correctList() {
+  if (!cur) return [];
+  return Object.entries(answers)
+    .filter(([pid, a]) => players[pid] && a && isCorrect(a.w, cur.answers) && (!a.t || a.t <= meta.deadline + 3000))
+    .sort(([, a], [, b]) => (a.t || 0) - (b.t || 0));
+}
+
+function updateLive() {
+  if (!meta || meta.state !== 'question') return;
+  const act = activePlayers();
+  if (isBee()) {
+    const n = act.filter(([id]) => answers[id]).length;
+    if ($('#liveTxt')) $('#liveTxt').innerHTML = `<b>${n}</b> / ${act.length} answered`;
+    if (act.length && n >= act.length) endQuestion();
+  } else {
+    const c = correctList();
+    if ($('#liveTxt')) $('#liveTxt').innerHTML = `✅ <b>${c.length}</b> / ${act.length} correct`;
+    if ($('#fast')) $('#fast').innerHTML = c.slice(0, 5).map(([id], i) => `<span class="chip">${['🥇', '🥈', '🥉', '4', '5'][i]} ${esc(players[id]?.name)}</span>`).join('');
+    if (act.length && c.length >= act.length) endQuestion();
+  }
+}
+
+setInterval(() => {
+  if (!meta || meta.state !== 'question') return;
+  const rem = meta.deadline - now();
+  const t = $('#timer'), b = $('#bar');
+  if (t) { t.textContent = Math.max(0, Math.ceil(rem / 1000)); t.classList.toggle('low', rem < 5000); }
+  if (b) b.style.width = Math.max(0, rem / (meta.settings.seconds * 1000) * 100) + '%';
+  if (rem <= -1200) endQuestion();
+}, 200);
+
+async function endQuestion() {
+  if (ending || meta.state !== 'question' || !cur) return;
+  ending = true;
+  try {
+    const q = meta.q;
+    answers = (await get(ref(db, `rooms/${code}/answers/${q}`))).val() || {};
+    const u = {};
+    const reveal = { answer: cur.show, of: activePlayers().length };
+    if (isBee()) {
+      const max = meta.settings.maxStrikes, outNames = [], outIds = [];
+      let correct = 0;
+      for (const [pid, p] of alivePlayers()) {
+        const a = answers[pid];
+        const ok = !!a && isCorrect(a.w, cur.answers) && (!a.t || a.t <= meta.deadline + 3000);
+        if (ok) { correct++; u[`judge/${q}/${pid}`] = { ok: true }; continue; }
+        const ns = (p.strikes || 0) + 1, out = ns >= max;
+        u[`players/${pid}/strikes`] = ns;
+        if (out) { u[`players/${pid}/out`] = true; outNames.push(p.name); outIds.push(pid); }
+        u[`judge/${q}/${pid}`] = { ok: false, strike: true, out };
+      }
+      const aliveAfter = alivePlayers().filter(([id]) => !outIds.includes(id));
+      reveal.correct = correct; reveal.outNames = outNames;
+      if (aliveAfter.length <= 1 && allPlayers().length > 1) {
+        reveal.gameOver = true;
+        const w = aliveAfter.length ? aliveAfter : alivePlayers();   // everyone out at once = joint winners
+        u['meta/winners'] = w.map(([, p]) => p.name);
+        u['meta/winnerIds'] = Object.fromEntries(w.map(([id]) => [id, true]));
+      }
+    } else {
+      const c = correctList();
+      c.forEach(([pid], i) => {
+        const pts = pointsFor(i);
+        u[`players/${pid}/score`] = (players[pid].score || 0) + pts;
+        u[`judge/${q}/${pid}`] = { ok: true, rank: i + 1, pts, n: answers[pid].n || 0 };
+      });
+      reveal.correct = c.length;
+      reveal.top = c.slice(0, 3).map(([pid], i) => ({ name: players[pid].name, pts: pointsFor(i) }));
+    }
+    u['meta/state'] = 'reveal';
+    u['meta/reveal'] = reveal;
+    await update(ref(db, `rooms/${code}`), u);
+  } finally { ending = false; }
+}
+
+async function finishGame() {
+  const u = { state: 'ended' };
+  if (!isBee()) {
+    const all = sortedByScore(), best = all.length ? (all[0][1].score || 0) : 0;
+    u.winners = all.slice(0, 3).map(([, p]) => p.name);
+    u.winnerIds = Object.fromEntries(all.filter(([, p]) => (p.score || 0) === best && best > 0).map(([id]) => [id, true]));
+  } else if (!meta.winners) {
+    const alive = alivePlayers();
+    const min = Math.min(...alive.map(([, p]) => p.strikes || 0));
+    const w = alive.filter(([, p]) => (p.strikes || 0) === min);
+    u.winners = w.map(([, p]) => p.name);
+    u.winnerIds = Object.fromEntries(w.map(([id]) => [id, true]));
+  }
+  await update(mref(), u);
+}
+
+async function playAgain() {
+  const u = { 'meta/state': 'lobby', 'meta/q': 0, 'meta/total': 0, 'meta/prompt': '', 'meta/reveal': null,
+    'meta/winners': null, 'meta/winnerIds': null, answers: null, judge: null };
+  for (const id of Object.keys(players)) { u[`players/${id}/score`] = 0; u[`players/${id}/strikes`] = 0; u[`players/${id}/out`] = false; }
+  await update(ref(db, `rooms/${code}`), u);
+}
+
+startScreen();
+</script>
+</body>
+</html>
