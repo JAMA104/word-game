@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>Vocab Games</title>
+<title>Enter Game Room</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body class="player">
@@ -38,7 +38,7 @@ const isBee = () => meta.mode === 'bee';
 // ---------- join ----------
 function joinScreen(msg) {
   unsubs.forEach(u => u()); unsubs = [];
-  app.innerHTML = `<div class="card center narrow"><h1>Vocab Game</h1>
+  app.innerHTML = `<div class="card center narrow"><h1>🎮 Enter Game Room</h1>
     ${msg ? `<p class="err">${esc(msg)}</p>` : ''}
     <label>Room code<input id="code" maxlength="4" autocapitalize="characters" autocomplete="off"
       value="${esc((params.get('room') || '').toUpperCase())}" style="text-transform:uppercase;letter-spacing:.2em;font-weight:800"></label>
